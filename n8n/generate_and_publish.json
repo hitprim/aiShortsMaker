@@ -1,0 +1,235 @@
+{
+  "name": "Shorts - generate & publish",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Генерация и публикация одного Shorts\n\nПоток (§1, §11):\n1. Cron раз в сутки\n2. POST /topic - LLM придумывает свежую тему (разные домены/форматы)\n3. POST /pipeline (dry_run=false) - FastAPI собирает видео + отдаёт title/hashtags\n4. Прочитать mp4 из общего volume (assets/output)\n5. Залить на YouTube (нативный узел, OAuth2) с title/description/tags\n6. POST /performance - формула+хук (топливо петли §5)\n7. Telegram-уведомление\n\nВАЖНО про доступ:\n- Загрузка видео (videos.insert) требует OAuth2 (youTubeOAuth2Api), НЕ API-ключ.\n- Простой ключ AIza... годится только для публичных read-запросов.\n- Секреты держим в n8n Credentials, не в этом JSON.\n\nFastAPI доступен внутри compose как http://fastapi:8000",
+        "height": 420,
+        "width": 420
+      },
+      "id": "note_main",
+      "name": "Описание",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -220,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 24
+            }
+          ]
+        }
+      },
+      "id": "trigger_cron",
+      "name": "Раз в сутки",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        280,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://fastapi:8000/topic",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"avoid\": []\n}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "http_topic",
+      "name": "Придумать тему",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        500,
+        300
+      ],
+      "notesInFlow": true,
+      "notes": "LLM придумывает свежую тему. Разнообразие (домен + формат хука, не только N фактов) - на стороне FastAPI /topic. Отдаёт {topic, formula} -> в /pipeline. avoid можно наполнять недавними темами, если захочешь дедуп."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://fastapi:8000/pipeline",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"topic\": {{ JSON.stringify($json.topic) }},\n  \"formula\": {{ JSON.stringify($json.formula) }},\n  \"dry_run\": false,\n  \"platform_targets\": [\"youtube\"]\n}",
+        "options": {
+          "timeout": 600000
+        }
+      },
+      "id": "http_pipeline",
+      "name": "Собрать видео (/pipeline)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        720,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Читаем готовый mp4 через fs и кладём в бинарное поле data для YouTube-ноды.\n// Нода readWriteFile в n8n 2.x заперта в белый список путей (/home/node/.n8n-files),\n// наш /files/output туда не входит - поэтому fs.readFileSync (NODE_FUNCTION_ALLOW_BUILTIN=fs).\nconst fs = require('fs');\nconst dir = $env.SHARED_OUTPUT_MOUNT || '/files/output';\nconst out = [];\nfor (const item of $input.all()) {\n  const fname = (item.json.video.path || '').split(/[\\\\/]/).pop();\n  const buffer = fs.readFileSync(dir + '/' + fname);\n  out.push({\n    json: item.json,\n    binary: {\n      data: {\n        data: buffer.toString('base64'),\n        mimeType: 'video/mp4',\n        fileName: fname,\n        fileExtension: 'mp4',\n      },\n    },\n  });\n}\nreturn out;"
+      },
+      "id": "read_mp4",
+      "name": "Прочитать mp4",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        940,
+        300
+      ],
+      "notesInFlow": true,
+      "notes": "fs.readFileSync + base64 в бинарное поле data. readWriteFile в n8n 2.x не пускает к /files/output (whitelist /home/node/.n8n-files)."
+    },
+    {
+      "parameters": {
+        "resource": "video",
+        "operation": "upload",
+        "title": "={{ ($('Собрать видео (/pipeline)').item.json.script.title || $('Собрать видео (/pipeline)').item.json.script.hook_text).slice(0, 100) }}",
+        "categoryId": "24",
+        "binaryProperty": "data",
+        "options": {
+          "description": "={{ $('Собрать видео (/pipeline)').item.json.script.title }}\n\n{{ ($('Собрать видео (/pipeline)').item.json.script.hashtags || []).map(h => '#' + h).join(' ') }}",
+          "tags": "={{ ($('Собрать видео (/pipeline)').item.json.script.hashtags || []).join(',') }}",
+          "privacyStatus": "private"
+        }
+      },
+      "id": "youtube_upload",
+      "name": "Залить на YouTube",
+      "type": "n8n-nodes-base.youTube",
+      "typeVersion": 1,
+      "position": [
+        1160,
+        300
+      ],
+      "credentials": {
+        "youTubeOAuth2Api": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "YouTube account (OAuth2)"
+        }
+      },
+      "notesInFlow": true,
+      "notes": "title <= script.title (фолбэк hook_text, обрезка до 100 символов - лимит YouTube). description = title + хештеги с '#'. tags = script.hashtags. privacyStatus=private - переключи на public, когда уверен. Требует OAuth2-credential, НЕ API-ключ."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://fastapi:8000/performance",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"video_id\": {{ JSON.stringify($json.uploadId || $json.id) }},\n  \"formula\": {{ JSON.stringify($('Собрать видео (/pipeline)').item.json.script.formula) }},\n  \"hook_text\": {{ JSON.stringify($('Собрать видео (/pipeline)').item.json.script.hook_text) }},\n  \"platform\": \"youtube\"\n}",
+        "options": {}
+      },
+      "id": "http_performance",
+      "name": "Записать перформанс",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1380,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "=Новый Shorts опубликован\nЗаголовок: {{ $('Собрать видео (/pipeline)').item.json.script.title }}\nФормула: {{ $('Собрать видео (/pipeline)').item.json.script.formula }}\nХештеги: {{ ($('Собрать видео (/pipeline)').item.json.script.hashtags || []).map(h => '#' + h).join(' ') }}\nСсылка: https://youtu.be/{{ $('Залить на YouTube').item.json.uploadId || $('Залить на YouTube').item.json.id }}",
+        "additionalFields": {
+          "parse_mode": "HTML",
+          "appendAttribution": false
+        }
+      },
+      "id": "telegram_notify",
+      "name": "Уведомить в Telegram",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1600,
+        300
+      ]
+    }
+  ],
+  "connections": {
+    "Раз в сутки": {
+      "main": [
+        [
+          {
+            "node": "Придумать тему",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Придумать тему": {
+      "main": [
+        [
+          {
+            "node": "Собрать видео (/pipeline)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Собрать видео (/pipeline)": {
+      "main": [
+        [
+          {
+            "node": "Прочитать mp4",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Прочитать mp4": {
+      "main": [
+        [
+          {
+            "node": "Залить на YouTube",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Залить на YouTube": {
+      "main": [
+        [
+          {
+            "node": "Записать перформанс",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Записать перформанс": {
+      "main": [
+        [
+          {
+            "node": "Уведомить в Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}

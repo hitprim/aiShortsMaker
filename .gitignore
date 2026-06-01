@@ -1,0 +1,20 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# артефакты рендера
+assets/output/
+*.mp4
+*.wav
+*.mp3
+*.ass
+
+# исключения: версионируем библиотеку петель и тестовые ассеты
+!assets/backgrounds/loops/*.mp4

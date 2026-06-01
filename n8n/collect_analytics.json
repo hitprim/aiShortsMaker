@@ -1,0 +1,100 @@
+{
+  "name": "Shorts - collect analytics",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Сбор аналитики -> петля обучения\n\nПоток (§5, §11):\n1. Cron каждые 6 часов\n2. Тянем retention_3s / views / ctr из YouTube Analytics API\n3. Маппим ответ в формат /metrics\n4. POST /performance/{video_id}/metrics - дозаполняем запись\n\nПосле этого /generate подмешивает топ-перформеров в few-shot.\nFastAPI внутри compose: http://fastapi:8000",
+        "height": 300,
+        "width": 380
+      },
+      "id": "note_main",
+      "name": "Описание",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [-160, 120]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 6
+            }
+          ]
+        }
+      },
+      "id": "trigger_cron",
+      "name": "Каждые 6 часов",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [280, 300]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "https://youtubeanalytics.googleapis.com/v2/reports",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "youTubeOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "ids", "value": "channel==MINE" },
+            { "name": "metrics", "value": "views,averageViewPercentage,cardClickRate" },
+            { "name": "dimensions", "value": "video" },
+            { "name": "startDate", "value": "={{ $now.minus({ days: 7 }).toFormat('yyyy-MM-dd') }}" },
+            { "name": "endDate", "value": "={{ $now.toFormat('yyyy-MM-dd') }}" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "http_analytics",
+      "name": "YouTube Analytics",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [500, 300],
+      "notesInFlow": true,
+      "notes": "Placeholder. Реальные метрики retention_3s нет напрямую - averageViewPercentage как прокси. Маппинг ниже приводит к нашему контракту [0..1]."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Ответ Analytics: rows = [[videoId, views, avgViewPct, cardClickRate], ...]\n// Маппим в наш контракт /metrics (доли 0..1).\nconst rows = $input.first().json.rows || [];\nreturn rows.map((r) => ({\n  json: {\n    video_id: r[0],\n    views: Number(r[1]) || 0,\n    retention_full: (Number(r[2]) || 0) / 100,\n    retention_3s: (Number(r[2]) || 0) / 100,\n    ctr: Number(r[3]) || 0,\n  },\n}));"
+      },
+      "id": "code_map",
+      "name": "В формат /metrics",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [720, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=http://fastapi:8000/performance/{{ $json.video_id }}/metrics",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"retention_3s\": {{ $json.retention_3s }},\n  \"retention_full\": {{ $json.retention_full }},\n  \"ctr\": {{ $json.ctr }},\n  \"views\": {{ $json.views }}\n}",
+        "options": {}
+      },
+      "id": "http_update",
+      "name": "Обновить метрики",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [940, 300]
+    }
+  ],
+  "connections": {
+    "Каждые 6 часов": {
+      "main": [[{ "node": "YouTube Analytics", "type": "main", "index": 0 }]]
+    },
+    "YouTube Analytics": {
+      "main": [[{ "node": "В формат /metrics", "type": "main", "index": 0 }]]
+    },
+    "В формат /metrics": {
+      "main": [[{ "node": "Обновить метрики", "type": "main", "index": 0 }]]
+    }
+  }
+}

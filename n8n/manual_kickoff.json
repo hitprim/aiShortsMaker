@@ -1,0 +1,162 @@
+{
+  "name": "Shorts - manual kickoff (фаза 1)",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Ручной AI-фон, фаза 1: сценарий -> задание на клип\n\nЗачем (§4 human-in-the-loop): иногда хочется поставить фоном настоящий\nAI-видеоклип (Seedance/Kling/ZSky), а не петлю из библиотеки. Проблема -\nсемантика: тему генерит система, заранее клип не сделаешь. Решение в две фазы.\n\nФаза 1 (этот воркфлоу):\n1. Форма: вводишь тему\n2. Минтим run_id (имя будущего файла)\n3. POST /generate - только сценарий (без сборки), отдаёт title/hashtags/video_prompt\n4. Сохраняем сценарий в manual_inbox/<run_id>.json (его заберёт фаза 2)\n5. Telegram: показываем video_prompt и просим сделать клип <run_id>.mp4\n\nДальше человек генерит вертикальный клип по video_prompt, называет его\n<run_id>.mp4 и кладёт в manual_inbox. Это ловит фаза 2 (manual_assemble).\n\nКлючевой момент: сценарий сохраняется и в фазе 2 НЕ перегенерится - иначе\nклип не совпал бы с текстом. FastAPI внутри compose: http://fastapi:8000",
+        "height": 460,
+        "width": 460
+      },
+      "id": "note_main",
+      "name": "Описание",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -260,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "formTitle": "Новый Shorts с ручным AI-фоном",
+        "formDescription": "Введи тему. Система сгенерит сценарий и скажет, какой клип сделать.",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "topic",
+              "placeholder": "5 фактов о космосе, которые от тебя скрывали",
+              "requiredField": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "trigger_form",
+      "name": "Запрос видео",
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2,
+      "position": [
+        280,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Минтим run_id - это будущее имя файла клипа (<run_id>.mp4) и сценария\n// (<run_id>.json). Короткий, файлово-безопасный, упорядоченный по времени.\nconst runId = 'm' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);\nreturn [{ json: { topic: $json.topic, run_id: runId } }];"
+      },
+      "id": "code_runid",
+      "name": "Сминтить run_id",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        500,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://fastapi:8000/generate",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"topic\": {{ JSON.stringify($json.topic) }}\n}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "http_generate",
+      "name": "Сценарий (/generate)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        720,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Пишем сценарий в manual_inbox/<run_id>.json напрямую через fs. Почему не\n// нода readWriteFile: её предпроверка прав падает на bind-mount Docker Desktop\n// (9p/drvfs), хотя fs.writeFileSync туда пишет нормально. Формат файла совпадает\n// с ScriptDraftIn - фаза 2 пришлёт его обратно в /pipeline без правок.\nconst fs = require('fs');\nconst dir = (typeof process !== 'undefined' && process.env && process.env.MANUAL_INBOX_DIR) || '/files/manual_inbox';\nconst runId = $('Сминтить run_id').first().json.run_id;\nconst script = $json;\nconst filePath = dir + '/' + runId + '.json';\nfs.writeFileSync(filePath, JSON.stringify(script, null, 2), 'utf-8');\nreturn [{\n  json: {\n    run_id: runId,\n    title: script.title,\n    formula: script.formula,\n    video_prompt: script.video_prompt,\n    file_path: filePath,\n  },\n}];"
+      },
+      "id": "code_save",
+      "name": "Сохранить сценарий",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        940,
+        300
+      ],
+      "notesInFlow": true,
+      "notes": "fs.writeFileSync в manual_inbox. Требует NODE_FUNCTION_ALLOW_BUILTIN=fs (см. docker-compose). Фаза 2 прочитает этот <run_id>.json, когда появится <run_id>.mp4."
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "=Сценарий готов, нужен ручной AI-клип\n\nrun_id: {{ $('Сохранить сценарий').item.json.run_id }}\nЗаголовок: {{ $('Сохранить сценарий').item.json.title }}\nФормула: {{ $('Сохранить сценарий').item.json.formula }}\n\nСделай вертикальный клип 9:16 по промпту:\n{{ $('Сохранить сценарий').item.json.video_prompt }}\n\nНазови файл {{ $('Сохранить сценарий').item.json.run_id }}.mp4 и положи в manual_inbox - сборка и публикация запустятся сами (фаза 2).",
+        "additionalFields": {
+          "parse_mode": "HTML",
+          "appendAttribution": false
+        }
+      },
+      "id": "telegram_task",
+      "name": "Задание в Telegram",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1380,
+        300
+      ],
+      "notesInFlow": true,
+      "notes": "Тут весь смысл: показываем video_prompt ПОСЛЕ генерации темы, чтобы клип совпал со сценарием. Требует Telegram-credential и TELEGRAM_CHAT_ID."
+    }
+  ],
+  "connections": {
+    "Запрос видео": {
+      "main": [
+        [
+          {
+            "node": "Сминтить run_id",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Сминтить run_id": {
+      "main": [
+        [
+          {
+            "node": "Сценарий (/generate)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Сценарий (/generate)": {
+      "main": [
+        [
+          {
+            "node": "Сохранить сценарий",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Сохранить сценарий": {
+      "main": [
+        [
+          {
+            "node": "Задание в Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}

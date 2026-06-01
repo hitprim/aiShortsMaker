@@ -1,0 +1,8 @@
+{
+  "loops": [
+    {"file": "aurora_calm.mp4", "mood_tags": ["calm", "intimate", "neutral", "buildup"]},
+    {"file": "interference_mystery.mp4", "mood_tags": ["mystery", "dark", "suspense", "neutral"]},
+    {"file": "plasma_dynamic.mp4", "mood_tags": ["dynamic", "energetic", "buildup"]},
+    {"file": "spiral_tension.mp4", "mood_tags": ["tension", "suspense", "aggressive", "energetic"]}
+  ]
+}

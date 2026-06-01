@@ -1,0 +1,258 @@
+{
+  "name": "Shorts - manual assemble (фаза 2)",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Ручной AI-фон, фаза 2: клип появился -> сборка и публикация\n\nЛовит момент, когда человек положил <run_id>.mp4 в manual_inbox (фаза 1\nдала ему run_id и video_prompt). Дальше:\n1. Schedule Trigger раз в минуту -> Code сканирует папку через fs\n2. Находим новый <run_id>.mp4, считаем пути, застолбляем маркером .done\n3. Читаем сохранённый сценарий <run_id>.json (тот же текст - НЕ перегенерим)\n4. POST /pipeline со script + background_path (ручной клип в обход селектора §4)\n5. Читаем готовый mp4 из output\n6. Заливаем на YouTube (OAuth2) с title/hashtags\n7. POST /performance - формула+хук (петля §5)\n8. Telegram-уведомление\n\nВАЖНО: background_path передаём ГЛАЗАМИ FastAPI (MANUAL_INBOX_API), а файл\nчитаем/ловим ГЛАЗАМИ n8n (MANUAL_INBOX_DIR) - это один и тот же том assets,\nпросто смонтирован в контейнеры по-разному. FastAPI: http://fastapi:8000",
+        "height": 480,
+        "width": 460
+      },
+      "id": "note_main",
+      "name": "Описание",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -280,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 1
+            }
+          ]
+        }
+      },
+      "id": "trigger_schedule",
+      "name": "Каждую минуту",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        280,
+        300
+      ],
+      "notesInFlow": true,
+      "notes": "Поллим manual_inbox раз в минуту. Раньше тут стоял localFileTrigger, но в n8n 2.x он не грузится (Unrecognized node type), и inotify всё равно не срабатывал на bind-mount Docker Desktop (9p). Скан папки делает следующая Code-нода через fs."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Сканируем manual_inbox через fs (localFileTrigger в n8n 2.x не грузится).\n// На каждый НОВЫЙ <run_id>.mp4 отдаём пути и сразу застолбляем файл маркером\n// <run_id>.done, чтобы следующий тик поллинга не запустил сборку повторно\n// (сборка+загрузка длится минуты, а поллинг тикает каждую минуту).\n// script_file - сценарий глазами n8n; background_path - тот же клип глазами FastAPI.\nconst fs = require('fs');\nconst dir = $env.MANUAL_INBOX_DIR || '/files/manual_inbox';\nconst apiDir = $env.MANUAL_INBOX_API || '/code/assets/manual_inbox';\nconst SETTLE_MS = 10000; // файл должен устояться 10с - грубый аналог awaitWriteFinish\nconst now = Date.now();\n\nlet names = [];\ntry { names = fs.readdirSync(dir); } catch (e) { return []; }\n\nconst out = [];\nfor (const name of names) {\n  if (!/\\.mp4$/i.test(name)) continue;\n  const runId = name.replace(/\\.mp4$/i, '');\n  const donePath = dir + '/' + runId + '.done';\n  if (fs.existsSync(donePath)) continue;              // уже взят в работу\n  const full = dir + '/' + name;\n  let st;\n  try { st = fs.statSync(full); } catch (e) { continue; }\n  if (now - st.mtimeMs < SETTLE_MS) continue;         // ещё копируется - подождём тика\n  fs.writeFileSync(donePath, new Date().toISOString(), 'utf-8'); // застолбили\n  out.push({ json: {\n    run_id: runId,\n    script_file: dir + '/' + runId + '.json',\n    background_path: apiDir + '/' + runId + '.mp4',\n  } });\n}\nreturn out;"
+      },
+      "id": "code_paths",
+      "name": "Найти новый клип",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        500,
+        300
+      ],
+      "notesInFlow": true,
+      "notes": "Скан папки + клейм маркером <run_id>.done. Если сборка упадёт, файл останется помечен done и повтор не запустится - удали <run_id>.done в manual_inbox, чтобы прогнать заново."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Читаем сохранённый фазой 1 сценарий <run_id>.json напрямую через fs\n// (нода readWriteFile спотыкается на правах bind-mount Docker Desktop).\n// Это ровно тот текст, под который сделан клип - в /pipeline уйдёт как есть.\nconst fs = require('fs');\nconst meta = $json;\nconst script = JSON.parse(fs.readFileSync(meta.script_file, 'utf-8'));\nreturn [{\n  json: {\n    run_id: meta.run_id,\n    background_path: meta.background_path,\n    script,\n  },\n}];"
+      },
+      "id": "code_read_script",
+      "name": "Прочитать сценарий",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        300
+      ],
+      "notesInFlow": true,
+      "notes": "fs.readFileSync (требует NODE_FUNCTION_ALLOW_BUILTIN=fs). Возвращает сценарий + run_id + background_path для /pipeline."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://fastapi:8000/pipeline",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"script\": {{ JSON.stringify($json.script) }},\n  \"background_path\": {{ JSON.stringify($json.background_path) }},\n  \"dry_run\": false,\n  \"platform_targets\": [\"youtube\"]\n}",
+        "options": {
+          "timeout": 600000
+        }
+      },
+      "id": "http_pipeline",
+      "name": "Собрать видео (/pipeline)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1160,
+        300
+      ],
+      "notesInFlow": true,
+      "notes": "Отдаём готовый сценарий (не topic) + ручной фон. /pipeline пропустит /generate и соберёт видео ровно по этому тексту - так клип совпадает с озвучкой."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Читаем готовый mp4 через fs и кладём в бинарное поле data для YouTube-ноды.\n// Нода readWriteFile в n8n 2.x заперта в белый список путей (/home/node/.n8n-files),\n// наш /files/output туда не входит - поэтому fs.readFileSync (NODE_FUNCTION_ALLOW_BUILTIN=fs).\nconst fs = require('fs');\nconst dir = $env.SHARED_OUTPUT_MOUNT || '/files/output';\nconst out = [];\nfor (const item of $input.all()) {\n  const fname = (item.json.video.path || '').split(/[\\\\/]/).pop();\n  const buffer = fs.readFileSync(dir + '/' + fname);\n  out.push({\n    json: item.json,\n    binary: {\n      data: {\n        data: buffer.toString('base64'),\n        mimeType: 'video/mp4',\n        fileName: fname,\n        fileExtension: 'mp4',\n      },\n    },\n  });\n}\nreturn out;"
+      },
+      "id": "read_mp4",
+      "name": "Прочитать mp4",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1380,
+        300
+      ],
+      "notesInFlow": true,
+      "notes": "fs.readFileSync + base64 в бинарное поле data. readWriteFile в n8n 2.x не пускает к /files/output (whitelist /home/node/.n8n-files)."
+    },
+    {
+      "parameters": {
+        "resource": "video",
+        "operation": "upload",
+        "title": "={{ ($('Собрать видео (/pipeline)').item.json.script.title || $('Собрать видео (/pipeline)').item.json.script.hook_text).slice(0, 100) }}",
+        "categoryId": "24",
+        "binaryProperty": "data",
+        "options": {
+          "description": "={{ $('Собрать видео (/pipeline)').item.json.script.title }}\n\n{{ ($('Собрать видео (/pipeline)').item.json.script.hashtags || []).map(h => '#' + h).join(' ') }}",
+          "tags": "={{ ($('Собрать видео (/pipeline)').item.json.script.hashtags || []).join(',') }}",
+          "privacyStatus": "private"
+        }
+      },
+      "id": "youtube_upload",
+      "name": "Залить на YouTube",
+      "type": "n8n-nodes-base.youTube",
+      "typeVersion": 1,
+      "position": [
+        1600,
+        300
+      ],
+      "credentials": {
+        "youTubeOAuth2Api": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "YouTube account (OAuth2)"
+        }
+      },
+      "notesInFlow": true,
+      "notes": "Требует OAuth2-credential (youTubeOAuth2Api), НЕ API-ключ. privacyStatus=private - переключи на public, когда уверен."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://fastapi:8000/performance",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"video_id\": {{ JSON.stringify($json.uploadId || $json.id) }},\n  \"formula\": {{ JSON.stringify($('Собрать видео (/pipeline)').item.json.script.formula) }},\n  \"hook_text\": {{ JSON.stringify($('Собрать видео (/pipeline)').item.json.script.hook_text) }},\n  \"platform\": \"youtube\"\n}",
+        "options": {}
+      },
+      "id": "http_performance",
+      "name": "Записать перформанс",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1820,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "=Ручной Shorts опубликован\nrun_id: {{ $('Прочитать сценарий').item.json.run_id }}\nЗаголовок: {{ $('Собрать видео (/pipeline)').item.json.script.title }}\nФормула: {{ $('Собрать видео (/pipeline)').item.json.script.formula }}\nХештеги: {{ ($('Собрать видео (/pipeline)').item.json.script.hashtags || []).map(h => '#' + h).join(' ') }}\nСсылка: https://youtu.be/{{ $('Залить на YouTube').item.json.uploadId || $('Залить на YouTube').item.json.id }}",
+        "additionalFields": {
+          "parse_mode": "HTML",
+          "appendAttribution": false
+        }
+      },
+      "id": "telegram_notify",
+      "name": "Уведомить в Telegram",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2040,
+        300
+      ]
+    }
+  ],
+  "connections": {
+    "Каждую минуту": {
+      "main": [
+        [
+          {
+            "node": "Найти новый клип",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Найти новый клип": {
+      "main": [
+        [
+          {
+            "node": "Прочитать сценарий",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Прочитать сценарий": {
+      "main": [
+        [
+          {
+            "node": "Собрать видео (/pipeline)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Собрать видео (/pipeline)": {
+      "main": [
+        [
+          {
+            "node": "Прочитать mp4",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Прочитать mp4": {
+      "main": [
+        [
+          {
+            "node": "Залить на YouTube",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Залить на YouTube": {
+      "main": [
+        [
+          {
+            "node": "Записать перформанс",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Записать перформанс": {
+      "main": [
+        [
+          {
+            "node": "Уведомить в Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}

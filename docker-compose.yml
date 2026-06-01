@@ -1,0 +1,69 @@
+services:
+  fastapi:
+    build: .
+    env_file: .env
+    environment:
+      # В compose БД доступна по имени сервиса postgres, а не localhost.
+      # environment перебивает env_file, поэтому .env с localhost остаётся валиден
+      # для локального run_once.py, а в контейнере используется правильный хост.
+      DATABASE_URL: postgresql+asyncpg://shorts:shorts@postgres:5432/shorts
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./app:/code/app
+      - ./assets:/code/assets
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: shorts
+      POSTGRES_PASSWORD: shorts
+      POSTGRES_DB: shorts
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U shorts"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  n8n:
+    image: n8nio/n8n:latest
+    environment:
+      N8N_BASIC_AUTH_ACTIVE: "true"
+      N8N_BASIC_AUTH_USER: ${N8N_BASIC_AUTH_USER:-admin}
+      N8N_BASIC_AUTH_PASSWORD: ${N8N_BASIC_AUTH_PASSWORD:-change-me}
+      GENERIC_TIMEZONE: Europe/Moscow
+      # По умолчанию n8n запрещает $env в выражениях нод (безопасность). Наши
+      # воркфлоу читают через $env пути томов и TELEGRAM_CHAT_ID - разрешаем.
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
+      # Разрешаем require('fs') в Code-нодах. Нужно, чтобы писать/читать сценарий
+      # напрямую: нода readWriteFile спотыкается на предпроверке прав bind-mount
+      # (9p/drvfs Docker Desktop), а fs.writeFileSync/readFileSync на нём работают.
+      NODE_FUNCTION_ALLOW_BUILTIN: fs
+      # Общий с FastAPI том assets смонтирован в /files. Воркфлоу видят тут output
+      # (готовые mp4) и manual_inbox (ручные AI-клипы human-in-the-loop §4).
+      SHARED_OUTPUT_MOUNT: /files/output
+      MANUAL_INBOX_DIR: /files/manual_inbox
+      # Путь к ручному фону ГЛАЗАМИ FastAPI (у него assets смонтирован в /code/assets).
+      # n8n кладёт клип в /files/manual_inbox, FastAPI читает его как /code/assets/manual_inbox.
+      MANUAL_INBOX_API: /code/assets/manual_inbox
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+    ports:
+      - "5678:5678"
+    volumes:
+      - n8ndata:/home/node/.n8n
+      - ./n8n:/workflows
+      - ./assets:/files
+    depends_on:
+      - fastapi
+
+volumes:
+  pgdata:
+  n8ndata:
